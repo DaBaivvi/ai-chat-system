@@ -16,15 +16,6 @@ A retrieval-augmented QA system for scientific papers, focusing on:
 ## Demo
 <img width="1728" height="999" alt="Bildschirmfoto 2026-04-30 um 15 06 03" src="https://github.com/user-attachments/assets/c5287fff-0543-4b2f-9ef2-ad1507d75269" />
 
-
-## How to run
-
-### Backend
-uvicorn backend.main:app --reload
-
-### Frontend
-open http://127.0.0.1:8000
-
 ## Project Structure
 backend/
 frontend/
