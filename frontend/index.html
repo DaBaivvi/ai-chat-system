@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Chat System</title>
+
+  <link rel="stylesheet" href="/static/style.css?v=6" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github-dark.min.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar collapsed" id="sidebar">
+      <div class="sidebar-top">
+        <button class="sidebar-toggle-btn" id="sidebarToggleBtn" type="button" aria-label="Toggle menu">≡</button>
+
+        <button class="new-chat-entry" id="newChatBtn" type="button">
+          <span class="new-chat-entry-icon">✎</span>
+          <span class="new-chat-entry-text">New chat</span>
+        </button>
+      </div>
+
+      <div class="sidebar-title" id="chatsTitle">Chats</div>
+      <div id="sessionList" class="session-list"></div>
+      
+      <div class="sidebar-title" id="documentsTitle">Documents</div>
+      <div id="documentList" class="document-list"></div>
+    </aside>
+
+    <div class="workspace">
+      <main class="main">
+        <header class="chat-header">
+          <div class="chat-title">Local Qwen Chat System</div>
+        </header>
+
+        <section id="chatBox" class="chat-box"></section>
+
+        <footer class="input-area">
+          <div class="input-shell">
+            <div class="input-toolbar">
+              <div class="input-tools">
+                <button class="tool-plus-btn" id="toolPlusBtn" type="button" aria-label="Open tools menu">+</button>
+
+                <div id="toolMenu" class="tool-menu hidden">
+                  <button class="tool-menu-item" id="uploadMenuBtn" type="button">
+                    <span class="tool-menu-icon">📄</span>
+                    <span class="upload-text">Upload document</span>
+                  </button>
+                </div>
+
+                <input type="file" id="fileInput" hidden />
+              </div>
+            </div>
+
+            <div class="input-main">
+              <textarea
+                id="messageInput"
+                placeholder="Ask Qwen"
+              ></textarea>
+              <button class="send-btn" id="sendBtn" type="button">Send</button>
+            </div>
+          </div>
+        </footer>
+      </main>
+
+      <aside id="citationPanel" class="citation-panel hidden">
+        <div id="citationResizeHandle" class="citation-resize-handle" aria-hidden="true"></div>
+
+        <div class="citation-panel-header">
+          <div class="citation-panel-header-main">
+            <div class="citation-panel-eyebrow">Citation Viewer</div>
+            <h3 id="citationPanelTitle">Document Viewer</h3>
+          </div>
+
+          <button
+            class="citation-close-btn"
+            type="button"
+            id="citationCloseBtn"
+            aria-label="Close citation panel"
+          >
+            ×
+          </button>
+        </div>
+
+        <div class="citation-panel-toolbar">
+          <button id="citationPrevBtn" type="button">‹</button>
+          <span id="citationPanelCounter">1 / 1</span>
+          <button id="citationNextBtn" type="button">›</button>
+        </div>
+
+        <div class="citation-panel-body">
+          <div id="citationPanelTop" class="citation-panel-top">
+            <div id="citationPanelMeta" class="citation-panel-meta"></div>
+            <div id="citationPanelList" class="citation-panel-list"></div>
+            <div id="citationPanelSnippet" class="citation-panel-snippet"></div>
+          </div>
+
+          <div
+            id="citationVerticalResizeHandle"
+            class="citation-vertical-resize-handle"
+            aria-hidden="true"
+          ></div>
+
+          <div id="citationPanelBottom" class="citation-panel-bottom">
+            <iframe
+              id="citationPdfFrame"
+              class="citation-pdf-frame"
+            ></iframe>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/lib/highlight.min.js"></script>
+  <script src="/static/app.js?v=6"></script>
+</body>
+</html>

@@ -1,0 +1,649 @@
+import json
+import re
+from typing import Any
+
+import faiss
+import numpy as np
+from sentence_transformers import SentenceTransformer
+
+from backend.rag.corpus.document_registry import (
+    get_doc_ids_by_collection,
+    get_document_by_doc_id,
+    get_canonical_doc_id,
+)
+from backend.rag.config import (
+    CHUNKS_FILE,
+    FAISS_INDEX_FILE,
+    EMBED_MODEL_NAME,
+    TOP_K,
+)
+from backend.rag.retrieve.recipe_loader import (
+    search_recipes,
+    format_recipe_results,
+)
+
+_embedding_model = None
+_faiss_index = None
+_chunks = None
+
+EXCLUDED_SOURCE_TYPES = {"reference"}
+
+
+MATERIAL_QUERY_KEYWORDS = {
+    "graphene": ["graphene"],
+    "hbn": ["hbn", "hexagonal boron nitride", "boron nitride"],
+    "mos2": ["mos2", "molybdenum disulfide"],
+    "mose2": ["mose2", "molybdenum diselenide"],
+    "ws2": ["ws2", "tungsten disulfide"],
+    "wse2": ["wse2", "tungsten diselenide"],
+    "cnt": ["cnt", "carbon nanotube", "carbon nanotubes"],
+}
+
+PARAMETER_QUERY_KEYWORDS = {
+    "precursor": ["precursor", "precursors", "feed gas", "feedstock", "methane", "acetylene", "ethylene", "methanol"],
+    "substrate": ["substrate", "substrates", "cu", "copper", "ni", "nickel", "sic", "quartz", "sio2"],
+    "catalyst": ["catalyst", "catalysts", "copper", "nickel", "ferrocene"],
+    "temperature": ["temperature", "temperatures", "heat", "heating", "celsius", "degc", "°c"],
+    "pressure": ["pressure", "pressures", "torr", "apcvd", "lpcvd", "ambient pressure"],
+    "time": ["time", "duration", "minutes", "minute", "hours", "hour", "growth time"],
+    "flow_rate": ["flow rate", "flow", "sccm", "argon", "hydrogen", "nitrogen", "helium"],
+}
+
+RESULT_QUERY_KEYWORDS = {
+    "monolayer": ["monolayer", "single layer", "single-layer", "1l"],
+    "bilayer": ["bilayer", "double layer", "double-layer", "2l"],
+    "multilayer": ["multilayer", "multi-layer", "few-layer", "few layer"],
+    "plasma": ["plasma"],
+}
+
+FIGURE_QUERY_KEYWORDS = [
+    "figure",
+    "fig",
+    "image",
+    "images",
+    "plot",
+    "plots",
+    "chart",
+    "charts",
+    "trend",
+    "trends",
+    "trajectory",
+    "trajectories",
+    "schematic",
+]
+
+WHY_OR_MECHANISM_QUERY_KEYWORDS = [
+    "why",
+    "reason",
+    "because",
+    "mechanism",
+    "preferred",
+    "advantage",
+    "advantages",
+]
+
+FIGURE_REFERENCE_QUERY_KEYWORDS = [
+    "which figure",
+    "what figure",
+    "which fig",
+    "what fig",
+    "shown in figure",
+    "shown in fig",
+]
+
+GROWTH_OUTCOME_QUERY_KEYWORDS = [
+    "growth outcome",
+    "growth outcomes",
+    "outcome",
+    "outcomes",
+    "result",
+    "results",
+    "layer number",
+    "monolayer",
+    "bilayer",
+    "multilayer",
+    "few-layer",
+    "few layer",
+]
+
+CAUSAL_TEXT_KEYWORDS = [
+    "due to",
+    "because",
+    "prevent",
+    "prevents",
+    "preventing",
+    "enable",
+    "enables",
+    "suppress",
+    "suppresses",
+    "suppressing",
+    "therefore",
+    "thus",
+]
+
+
+def get_embedding_model() -> SentenceTransformer:
+    global _embedding_model
+    if _embedding_model is None:
+        _embedding_model = SentenceTransformer(EMBED_MODEL_NAME)
+    return _embedding_model
+
+
+def load_chunks() -> list[dict]:
+    global _chunks
+    if _chunks is None:
+        if not CHUNKS_FILE.exists():
+            raise FileNotFoundError(f"Chunks file not found: {CHUNKS_FILE}")
+
+        with open(CHUNKS_FILE, "r", encoding="utf-8") as f:
+            _chunks = json.load(f)
+
+    return _chunks
+
+
+def load_faiss_index():
+    global _faiss_index
+    if _faiss_index is None:
+        if not FAISS_INDEX_FILE.exists():
+            raise FileNotFoundError(f"FAISS index file not found: {FAISS_INDEX_FILE}")
+
+        _faiss_index = faiss.read_index(str(FAISS_INDEX_FILE))
+
+    return _faiss_index
+
+
+def embed_query(query: str) -> np.ndarray:
+    if not query.strip():
+        raise ValueError("Query cannot be empty.")
+
+    model = get_embedding_model()
+    embedding = model.encode([query])
+    return np.asarray(embedding, dtype="float32")
+
+
+def _normalize_query(query: str) -> str:
+    return re.sub(r"\s+", " ", query.lower()).strip()
+
+
+def _query_asks_why_or_mechanism(query_low: str) -> bool:
+    return any(keyword in query_low for keyword in WHY_OR_MECHANISM_QUERY_KEYWORDS)
+
+
+def _query_asks_figure_reference(query_low: str) -> bool:
+    return any(keyword in query_low for keyword in FIGURE_REFERENCE_QUERY_KEYWORDS)
+
+
+def _query_asks_growth_outcome(query_low: str) -> bool:
+    return any(keyword in query_low for keyword in GROWTH_OUTCOME_QUERY_KEYWORDS)
+
+
+def _detect_query_tags(query: str) -> dict[str, set[str] | bool]:
+    query_low = _normalize_query(query)
+
+    material_tags = {
+        tag
+        for tag, keywords in MATERIAL_QUERY_KEYWORDS.items()
+        if any(keyword in query_low for keyword in keywords)
+    }
+    parameter_tags = {
+        tag
+        for tag, keywords in PARAMETER_QUERY_KEYWORDS.items()
+        if any(keyword in query_low for keyword in keywords)
+    }
+    result_tags = {
+        tag
+        for tag, keywords in RESULT_QUERY_KEYWORDS.items()
+        if any(keyword in query_low for keyword in keywords)
+    }
+    wants_figure = any(keyword in query_low for keyword in FIGURE_QUERY_KEYWORDS)
+
+    return {
+        "material_tags": material_tags,
+        "parameter_tags": parameter_tags,
+        "result_tags": result_tags,
+        "wants_figure": wants_figure,
+        "asks_why_or_mechanism": _query_asks_why_or_mechanism(query_low),
+        "asks_figure_reference": _query_asks_figure_reference(query_low),
+        "asks_growth_outcome": _query_asks_growth_outcome(query_low),
+    }
+
+
+def _base_similarity_score(distance: float) -> float:
+    return 1.0 / (1.0 + max(distance, 0.0))
+
+
+def _looks_like_reference_noise(text: str) -> bool:
+    text_low = text.lower()
+
+    reference_signals = 0
+    if "et al." in text_low:
+        reference_signals += 1
+    if re.search(r"\b(19|20)\d{2}\b", text_low):
+        reference_signals += 1
+    if "doi.org" in text_low or "doi:" in text_low:
+        reference_signals += 1
+    if "proceedings of" in text_low:
+        reference_signals += 1
+    if re.search(r"\b\d+\s*\(\d{4}\)\s*:\s*\d+", text_low):
+        reference_signals += 1
+
+    return reference_signals >= 3
+
+
+def _looks_like_footer_noise(text: str) -> bool:
+    text_low = text.lower()
+    noise_patterns = [
+        "downloaded from",
+        "wiley online library",
+        "terms and conditions",
+        "creative commons",
+        "oa articles are governed",
+        "provided the original work is properly cited",
+    ]
+    return any(pattern in text_low for pattern in noise_patterns)
+
+
+def _has_causal_language(text: str) -> bool:
+    text_low = text.lower()
+    return any(keyword in text_low for keyword in CAUSAL_TEXT_KEYWORDS)
+
+
+def _canonical_doc_id_from_doc_id(doc_id: str | None) -> str | None:
+    if not doc_id:
+        return None
+
+    doc = get_document_by_doc_id(doc_id)
+    if not doc:
+        return doc_id
+
+    return get_canonical_doc_id(doc) or doc_id
+
+
+def _result_canonical_doc_id(item: dict[str, Any]) -> str | None:
+    return _canonical_doc_id_from_doc_id(item.get("doc_id"))
+
+
+def _chunk_canonical_doc_id(chunk: dict[str, Any]) -> str | None:
+    return _canonical_doc_id_from_doc_id(chunk.get("doc_id"))
+
+
+def _score_chunk(chunk: dict[str, Any], distance: float, query_signals: dict[str, set[str] | bool]) -> tuple[float, list[str]]:
+    score = _base_similarity_score(distance)
+    reasons = [f"base={score:.4f}"]
+
+    source_type = chunk.get("source_type") or "paragraph"
+    if source_type == "figure_caption":
+        score += 0.10
+        reasons.append("figure_caption:+0.10")
+    elif source_type == "paragraph":
+        score += 0.05
+        reasons.append("paragraph:+0.05")
+    elif source_type == "reference":
+        score -= 0.35
+        reasons.append("reference:-0.35")
+
+    material_tags = set(chunk.get("material_tags") or [])
+    parameter_tags = set(chunk.get("parameter_tags") or [])
+    result_tags = set(chunk.get("result_tags") or [])
+
+    query_material_tags = set(query_signals["material_tags"])
+    query_parameter_tags = set(query_signals["parameter_tags"])
+    query_result_tags = set(query_signals["result_tags"])
+
+    material_overlap = material_tags & query_material_tags
+    parameter_overlap = parameter_tags & query_parameter_tags
+    result_overlap = result_tags & query_result_tags
+
+    if material_overlap:
+        bonus = 0.15 * len(material_overlap)
+        score += bonus
+        reasons.append(f"material_match:+{bonus:.2f}")
+
+    if parameter_overlap:
+        bonus = 0.12 * len(parameter_overlap)
+        score += bonus
+        reasons.append(f"parameter_match:+{bonus:.2f}")
+
+    if result_overlap:
+        bonus = 0.12 * len(result_overlap)
+        score += bonus
+        reasons.append(f"result_match:+{bonus:.2f}")
+
+    text = chunk.get("text", "")
+
+    if query_signals["wants_figure"] and source_type == "figure_caption":
+        score += 0.20
+        reasons.append("figure_query:+0.20")
+
+    if query_signals["asks_figure_reference"]:
+        if source_type == "figure_caption":
+            score += 0.18
+            reasons.append("figure_reference_query:+0.18")
+        if chunk.get("figure_id"):
+            score += 0.08
+            reasons.append("has_figure_id:+0.08")
+
+    if query_signals["asks_why_or_mechanism"]:
+        if source_type == "paragraph":
+            score += 0.10
+            reasons.append("mechanism_query_paragraph:+0.10")
+            if not _has_causal_language(text):
+                score -= 0.08
+                reasons.append("mechanism_paragraph_without_causal_language:-0.08")
+        if _has_causal_language(text):
+            score += 0.12
+            reasons.append("causal_language:+0.12")
+
+    if query_signals["asks_growth_outcome"]:
+        if result_tags:
+            bonus = 0.12 * len(result_tags)
+            score += bonus
+            reasons.append(f"outcome_tag_bonus:+{bonus:.2f}")
+        if parameter_overlap and not result_overlap:
+            score -= 0.08
+            reasons.append("outcome_query_parameter_only:-0.08")
+
+    if _looks_like_footer_noise(text):
+        score -= 0.25
+        reasons.append("footer_noise:-0.25")
+
+    if _looks_like_reference_noise(text) and source_type != "reference":
+        score -= 0.20
+        reasons.append("reference_like_noise:-0.20")
+
+    if len(text.strip()) < 80:
+        score -= 0.05
+        reasons.append("short_text:-0.05")
+
+    return score, reasons
+
+
+def _build_result(chunk: dict[str, Any], distance: float, rerank_score: float, rerank_reasons: list[str], initial_rank: int) -> dict[str, Any]:
+    doc_id = chunk.get("doc_id")
+    canonical_doc_id = _chunk_canonical_doc_id(chunk)
+
+    return {
+        "rank": initial_rank,
+        "score": float(distance),
+        "rerank_score": float(rerank_score),
+        "rerank_reasons": rerank_reasons,
+        "chunk_id": chunk["chunk_id"],
+        "doc_id": doc_id,
+        "canonical_doc_id": canonical_doc_id,
+        "title": chunk.get("title"),
+        "text": chunk.get("text", ""),
+        "source": chunk.get("source"),
+        "page": chunk.get("page"),
+        "section": chunk.get("section"),
+        "subsection": chunk.get("subsection"),
+        "source_type": chunk.get("source_type"),
+        "figure_id": chunk.get("figure_id"),
+        "material_tags": chunk.get("material_tags", []),
+        "parameter_tags": chunk.get("parameter_tags", []),
+        "result_tags": chunk.get("result_tags", []),
+        "cleaning_flags": chunk.get("cleaning_flags", {}),
+    }
+
+
+def _deduplicate_by_canonical_signature(results: list[dict]) -> list[dict]:
+    deduped = []
+    seen = set()
+
+    for item in results:
+        key = (
+            item.get("canonical_doc_id") or item.get("doc_id"),
+            item.get("page"),
+            item.get("source_type"),
+            item.get("figure_id"),
+            (item.get("text", "")[:180]).strip(),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+
+    return deduped
+
+
+def _select_diverse_results(results: list[dict], top_k: int) -> list[dict]:
+    selected = []
+    figure_counts = {}
+    page_counts = {}
+    canonical_page_counts = {}
+
+    for item in results:
+        source_type = item.get("source_type")
+        figure_id = item.get("figure_id")
+        page = item.get("page")
+        canonical_doc_id = item.get("canonical_doc_id") or item.get("doc_id")
+
+        if source_type == "figure_caption" and figure_id:
+            figure_key = (canonical_doc_id, figure_id)
+            count = figure_counts.get(figure_key, 0)
+            if count >= 1:
+                continue
+
+        if page is not None:
+            page_key = (canonical_doc_id, page)
+            count = page_counts.get(page_key, 0)
+            if count >= 2:
+                continue
+
+        canonical_page_key = (canonical_doc_id, page, source_type)
+        if canonical_page_counts.get(canonical_page_key, 0) >= 1:
+            continue
+
+        selected.append(item)
+
+        if source_type == "figure_caption" and figure_id:
+            figure_key = (canonical_doc_id, figure_id)
+            figure_counts[figure_key] = figure_counts.get(figure_key, 0) + 1
+
+        if page is not None:
+            page_key = (canonical_doc_id, page)
+            page_counts[page_key] = page_counts.get(page_key, 0) + 1
+
+        canonical_page_counts[canonical_page_key] = canonical_page_counts.get(canonical_page_key, 0) + 1
+
+        if len(selected) >= top_k:
+            break
+
+    has_paragraph = any(item.get("source_type") == "paragraph" for item in selected)
+
+    paragraph_candidates = [
+        item for item in results
+        if item.get("source_type") == "paragraph"
+    ]
+
+    paragraph_candidate = None
+    if paragraph_candidates:
+        paragraph_candidate = max(
+            paragraph_candidates,
+            key=lambda item: item.get("rerank_score", 0.0),
+        )
+
+    if paragraph_candidate is None:
+        return selected[:top_k]
+
+    if has_paragraph:
+        paragraph_positions = [
+            i for i, item in enumerate(selected)
+            if item.get("source_type") == "paragraph"
+        ]
+        weakest_paragraph_idx = min(
+            paragraph_positions,
+            key=lambda idx: selected[idx].get("rerank_score", 0.0),
+        )
+        if paragraph_candidate.get("rerank_score", 0.0) > selected[weakest_paragraph_idx].get("rerank_score", 0.0):
+            selected[weakest_paragraph_idx] = paragraph_candidate
+        return selected[:top_k]
+
+    if len(selected) < top_k:
+        if paragraph_candidate not in selected:
+            selected.append(paragraph_candidate)
+        return selected[:top_k]
+
+    replace_idx = None
+    for i in range(len(selected) - 1, -1, -1):
+        source_type = selected[i].get("source_type")
+        if source_type == "figure_caption":
+            replace_idx = i
+            break
+
+    if replace_idx is None:
+        replace_idx = len(selected) - 1
+
+    if paragraph_candidate not in selected:
+        selected[replace_idx] = paragraph_candidate
+
+    return selected[:top_k]
+
+
+def search_similar_chunks(
+    query: str,
+    top_k: int = TOP_K,
+    allowed_collections: list[str] | None = None,
+    preferred_doc_ids: list[str] | None = None,
+    overfetch_factor: int = 12,
+) -> list[dict]:
+    chunks = load_chunks()
+    index = load_faiss_index()
+    query_embedding = embed_query(query)
+
+    allowed_doc_ids = get_doc_ids_by_collection(allowed_collections)
+    preferred_doc_id_set = {
+        _canonical_doc_id_from_doc_id(doc_id)
+        for doc_id in (preferred_doc_ids or [])
+        if doc_id
+    }
+
+    query_signals = _detect_query_tags(query)
+
+    search_k = min(max(top_k * overfetch_factor, top_k), len(chunks))
+    distances, indices = index.search(query_embedding, search_k)
+
+    reranked_results = []
+
+    for rank, chunk_idx in enumerate(indices[0]):
+        if chunk_idx < 0 or chunk_idx >= len(chunks):
+            continue
+
+        chunk = chunks[chunk_idx]
+        doc_id = chunk.get("doc_id")
+        source_type = chunk.get("source_type") or "paragraph"
+
+        if allowed_doc_ids and doc_id not in allowed_doc_ids:
+            continue
+
+        if source_type in EXCLUDED_SOURCE_TYPES:
+            continue
+
+        rerank_score, rerank_reasons = _score_chunk(
+            chunk=chunk,
+            distance=float(distances[0][rank]),
+            query_signals=query_signals,
+        )
+
+        canonical_doc_id = _chunk_canonical_doc_id(chunk)
+        if preferred_doc_id_set and canonical_doc_id in preferred_doc_id_set:
+            rerank_score += 0.35
+            rerank_reasons.append("preferred_doc:+0.35")
+
+        result = _build_result(
+            chunk=chunk,
+            distance=float(distances[0][rank]),
+            rerank_score=rerank_score,
+            rerank_reasons=rerank_reasons,
+            initial_rank=rank + 1,
+        )
+        reranked_results.append(result)
+
+    reranked_results.sort(
+        key=lambda item: (
+            -(item.get("rerank_score") or 0.0),
+            item.get("score") or 9999.0,
+        )
+    )
+
+    reranked_results = _deduplicate_by_canonical_signature(reranked_results)
+    selected = _select_diverse_results(reranked_results, top_k=top_k)
+
+    for i, item in enumerate(selected, start=1):
+        item["rank"] = i
+
+    return selected
+
+
+def format_retrieval_results(results: list[dict]) -> str:
+    formatted_parts = []
+
+    for item in results:
+        source = item.get("source", "Unknown source")
+        page = item.get("page")
+        section = item.get("section")
+        source_type = item.get("source_type")
+        figure_id = item.get("figure_id")
+        text = item.get("text", "").strip()
+
+        meta_parts = [source]
+        if page is not None:
+            meta_parts.append(f"p.{page}")
+        if section:
+            meta_parts.append(section)
+        if source_type:
+            meta_parts.append(source_type)
+        if figure_id:
+            meta_parts.append(figure_id)
+
+        meta_text = " | ".join(meta_parts)
+
+        formatted_parts.append(
+            f"[Evidence {item['rank']}]\n"
+            f"({meta_text})\n"
+            f"{text}"
+        )
+
+    return "\n\n".join(formatted_parts)
+
+
+def retrieve_evidence_bundle(
+    query: str,
+    top_k: int = TOP_K,
+    allowed_collections: list[str] | None = None,
+    preferred_doc_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    chunk_results = search_similar_chunks(
+        query=query,
+        top_k=top_k,
+        allowed_collections=allowed_collections,
+        preferred_doc_ids=preferred_doc_ids,
+    )
+
+    recipe_results = search_recipes(
+        query=query,
+        allowed_collections=allowed_collections,
+        preferred_doc_ids=preferred_doc_ids,
+    )
+
+    formatted_chunk_context = format_retrieval_results(chunk_results)
+    formatted_recipe_context = format_recipe_results(recipe_results)
+
+    return {
+        "query": query,
+        "chunk_results": chunk_results,
+        "recipe_results": recipe_results,
+        "formatted_chunk_context": formatted_chunk_context,
+        "formatted_recipe_context": formatted_recipe_context,
+    }
+
+
+if __name__ == "__main__":
+    test_query = "Why is copper preferred for graphene growth?"
+    results = search_similar_chunks(test_query, top_k=4)
+
+    print("\n=== RAW RESULTS ===")
+    for r in results:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+
+    print("\n=== FORMATTED CONTEXT ===")
+    print(format_retrieval_results(results))
